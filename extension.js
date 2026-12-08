@@ -363,6 +363,19 @@ function buildAirQualityUrl(lat, lon) {
     return `https://air-quality-api.open-meteo.com/v1/air-quality?${params}`;
 }
 
+function parseOpenMeteoAq(raw) {
+    const h = raw?.hourly;
+    if (!h?.time) return { pm25: null, pm10: null };
+
+    const now = new Date();
+    let idx = h.time.findIndex(t => new Date(t) >= now);
+    if (idx < 0) idx = 0;
+    return {
+        pm25: h.pm2_5?.[idx] ?? null,
+        pm10: h.pm10?.[idx] ?? null,
+    };
+}
+
 // Minimal Open-Meteo request for just the 7-day dominant wind directions.
 // Used to backfill the daily forecast when the selected provider (e.g.
 // WeatherAPI) omits a per-day wind direction.
@@ -1324,6 +1337,9 @@ function precipSparkline(series, height, opts = {}) {
 class WeatherPanel {
     constructor() {
         this._data       = null;
+        this._locationName = null;
+        this._status     = null;
+        this._statusMsg  = null;
         this._tab        = 'current';
         // Index into _data.alerts to show alone on the Alerts tab, or null for
         // all. Set when an alert in the banner is clicked; cleared by any tab
@@ -1344,14 +1360,18 @@ class WeatherPanel {
         this._mapRequestCb  = null;   // indicator hook to lazily fetch radar when the Map tab is viewed
         this._mapState      = 'loading';  // 'loading' | 'failed' — only shown while there are no tiles yet
 
+        // UI is built lazily on first use so enable() returns quickly. See
+        // _ensureBuilt().
+        this._built = false;
+
         this.actor = vbox('wp-panel');
-        this._build();
+        // NOTE: _build() is intentionally NOT called here.
     }
 
     _build() {
         // ── Header ────────────────────────────────────────────────────────
         const header = hbox('wp-header');
-        this._locationLbl = label('Loading…', 'wp-location');
+        this._locationLbl = label(this._locationName || 'Loading…', 'wp-location');
 
         this._refreshBtn = new St.Button({
             label:       '↻',
@@ -1417,10 +1437,30 @@ class WeatherPanel {
         this._scroll.set_child(this._content);
         this.actor.add_child(this._scroll);
 
+        this._built = true;
         this._selectTab('current');
+        if (this._status === 'loading') {
+            this._content.destroy_all_children();
+            this._content.add_child(label('Fetching weather…', 'wp-status'));
+        } else if (this._status === 'error') {
+            this._content.destroy_all_children();
+            const box = vbox('wp-error');
+            box.add_child(label('⚠️', 'wp-error-icon'));
+            box.add_child(label(this._statusMsg || 'Unable to load weather', 'wp-error-msg'));
+            this._content.add_child(box);
+        }
+    }
+
+    // Ensure the panel UI has been constructed before any method touches DOM
+    // elements. Called lazily so enable() doesn't block building all tabs
+    // upfront when the user may never open the panel.
+    _ensureBuilt() {
+        if (this._built) return;
+        this._build();
     }
 
     _selectTab(id, alertFilter = null) {
+        this._ensureBuilt();
         // Default null clears the filter, so a direct Alerts-tab click — even
         // while it is already active — reverts to showing all alerts. Only the
         // banner passes a specific index.
@@ -1441,6 +1481,11 @@ class WeatherPanel {
 
     destroy() {
         this._stopMapAnimation();
+        if (!this._built) {
+            this.actor?.destroy();
+            this.actor = null;
+            return;
+        }
         if (this._refreshSignalId) {
             this._refreshBtn.disconnect(this._refreshSignalId);
             this._refreshSignalId = null;
@@ -1477,27 +1522,37 @@ class WeatherPanel {
     // spinner, 'failed' shows the unavailable message. Once tiles arrive, the
     // indicator delivers them via setData and the message is replaced.
     setMapStatus(status) {
+        this._ensureBuilt();
         this._mapState = status;
         if (this._tab === 'map') this._render();
     }
 
     // Re-render the current tab. Needed when panel-size changes, since the Map
     // tab sizes its tiles in JS from the active size class rather than via CSS.
-    relayout() { this._render(); }
+    relayout() { this._ensureBuilt(); this._render(); }
 
     // Called when the menu closes so the next open shows all alerts rather than
     // a stale single-alert filter. No re-render needed — the panel is hidden and
     // the next open's setData() re-renders.
     resetAlertFilter() { this._alertFilter = null; }
 
-    setLocation(name) { this._locationLbl.set_text(name || 'Unknown'); }
+    setLocation(name) {
+        this._locationName = name || 'Unknown';
+        if (this._built) this._locationLbl.set_text(this._locationName);
+    }
 
     setLoading() {
+        this._status = 'loading';
+        this._statusMsg = null;
+        if (!this._built) return;
         this._content.destroy_all_children();
         this._content.add_child(label('Fetching weather…', 'wp-status'));
     }
 
     setError(msg) {
+        this._status = 'error';
+        this._statusMsg = msg;
+        if (!this._built) return;
         this._content.destroy_all_children();
         const box = vbox('wp-error');
         box.add_child(label('⚠️', 'wp-error-icon'));
@@ -1507,11 +1562,14 @@ class WeatherPanel {
 
     setData(data, render = true) {
         this._data = data;
+        this._status = null;
+        this._statusMsg = null;
         // Background refreshes land while the menu is closed; storing the data
         // is enough then. The panel is rebuilt when the menu opens (open-state-
         // changed → _fetch → setData with render=true), so skipping the full
         // destroy_all_children/rebuild here avoids wasted work nobody can see.
         if (!render) return;
+        this._ensureBuilt();
         const alerts = data.alerts ?? [];
         this._renderAlertsBanner(alerts);
         if (alerts.length) {
@@ -1544,11 +1602,13 @@ class WeatherPanel {
     }
 
     setMapWebsite(siteKey) {
+        this._ensureBuilt();
         this._mapWebsite = siteKey;
         if (this._tab === 'map') this._render();
     }
 
     setShowDailyDesc(show) {
+        this._ensureBuilt();
         this._showDailyDesc = show;
         if (this._tab === 'daily') this._render();
     }
@@ -2224,10 +2284,13 @@ class WeatherIndicator extends PanelMenu.Button {
         this._locName  = '';
         this._busy     = false;
         this._destroyed = false; // set in destroy(); guards async continuations after teardown
-        this._geoclue  = null;   // cached GeoClue client, created once and reused
-        this._geoLat   = null;   // coords of the last reverse-geocode; skip re-geocoding when unchanged
-        this._geoLon   = null;
-        this._mapBusy  = false;  // guards the lazy radar fetch
+        this._geoclue         = null;   // cached GeoClue client, created once and reused
+        this._geoLat          = null;   // coords of the last reverse-geocode; skip re-geocoding when unchanged
+        this._geoLon          = null;
+        this._geocluePending  = false;  // GeoClue resolution in progress (fire-and-forget)
+        this._geoclueLastTry  = 0;      // timestamp (ms) of last GeoClue attempt, for throttling
+        this._geoclueRetryMs  = 300000; // don't retry GeoClue more than once per 5 minutes
+        this._mapBusy         = false;  // guards the lazy radar fetch
 
         this._cachedParsed = null;
         this._lastFetch    = 0;
@@ -2286,7 +2349,7 @@ class WeatherIndicator extends PanelMenu.Button {
         this.menu.addMenuItem(section);
 
         this._menuSignalId = this.menu.connect('open-state-changed', (_m, open) => {
-            if (open) { this._fetch(false); this._ensureMap(); this._panel.resumeMap(); }
+            if (open) { this._panel._ensureBuilt(); this._fetch(false); this._ensureMap(); this._panel.resumeMap(); }
             else      { this._panel.pauseMap(); this._panel.resetAlertFilter(); }
         });
 
@@ -2433,70 +2496,166 @@ class WeatherIndicator extends PanelMenu.Button {
             return;
         }
 
-        // Create the GeoClue client once and reuse it across fetches. A fresh
-        // client per fetch churns D-Bus every refresh and leaves teardown to GC;
-        // GClueSimple instead pushes location updates into the cached object.
-        if (!this._geoclue) {
-            this._geoclue = await new Promise(resolve => {
-                // If geoclue never calls back, resolve null after 15s so _fetch
-                // falls back to last-known coords rather than hanging forever.
-                let settled = false;
-                const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => {
-                    if (!settled) {
-                        settled = true;
-                        logError('[WeatherPrime] GeoClue init timed out');
-                        resolve(null);
+        // Auto mode: use last-known settings coords immediately so the panel
+        // shows right away. GeoClue refinement happens in the background via
+        // _refreshLocationFromGeoClue() — we never block on it here.
+        const lat = this._settings.get_double('location-latitude');
+        const lon = this._settings.get_double('location-longitude');
+        const name = this._settings.get_string('location-name');
+
+        if (lat !== 0 || lon !== 0) {
+            this._lat     = lat;
+            this._lon     = lon;
+            this._locName = name || 'Last known location';
+            this._refreshLocationFromGeoClue();  // fire-and-forget
+            return;
+        }
+
+        // First run: no settings coords yet. Try GeoClue with a short timeout.
+        // If it fails, the user will need to set a location manually in Preferences.
+        // Reuse an existing client rather than creating a new one per call.
+        if (this._geoclue) {
+            const loc = this._geoclue.get_location() ?? null;
+            if (loc) {
+                this._lat = loc.latitude;
+                this._lon = loc.longitude;
+                reverseGeocode(this._lat, this._lon).then(name => {
+                    if (!this._destroyed) {
+                        this._locName = name;
+                        this._geoLat = this._lat;
+                        this._geoLon = this._lon;
+                        this._panel?.setLocation(this._locName);
                     }
-                    return GLib.SOURCE_REMOVE;
+                }).catch(() => {
+                    if (!this._destroyed) {
+                        this._locName = `${this._lat.toFixed(4)}, ${this._lon.toFixed(4)}`;
+                        this._geoLat = this._lat;
+                        this._geoLon = this._lon;
+                        this._panel?.setLocation(this._locName);
+                    }
                 });
-                Geoclue.Simple.new('weather-prime', Geoclue.AccuracyLevel.CITY, null,
-                    (_obj, result) => {
-                        if (settled) return;
-                        settled = true;
-                        GLib.source_remove(timeoutId);
-                        try { resolve(Geoclue.Simple.new_finish(result)); }
-                        catch (e) { logError('[WeatherPrime] GeoClue init failed:', e.message); resolve(null); }
-                    });
-            });
-            // destroy() can run during the await above; at that point _geoclue
-            // is still null so destroy()'s client.stop() is skipped. Stop the
-            // just-resolved client ourselves rather than leak a live D-Bus
-            // location subscription attached to a torn-down indicator.
-            if (this._destroyed) {
-                try { this._geoclue?.get_client()?.stop(); } catch { /* no client under portal */ }
-                this._geoclue = null;
                 return;
             }
+        }
+        this._geoclueLastTry = Date.now();
+        this._geoclue = await new Promise(resolve => {
+            let settled = false;
+            const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+                if (!settled) {
+                    settled = true;
+                    logError('[WeatherPrime] GeoClue init timed out');
+                    resolve(null);
+                }
+                return GLib.SOURCE_REMOVE;
+            });
+            Geoclue.Simple.new('weather-prime', Geoclue.AccuracyLevel.CITY, null,
+                (_obj, result) => {
+                    if (settled) return;
+                    settled = true;
+                    GLib.source_remove(timeoutId);
+                    try { resolve(Geoclue.Simple.new_finish(result)); }
+                    catch (e) { logError('[WeatherPrime] GeoClue init failed:', e.message); resolve(null); }
+                });
+        });
+        if (this._destroyed) {
+            try { this._geoclue?.get_client()?.stop(); } catch { /* no client under portal */ }
+            this._geoclue = null;
+            return;
         }
 
         const loc = this._geoclue?.get_location() ?? null;
         if (loc) {
             this._lat = loc.latitude;
             this._lon = loc.longitude;
-            // Reverse-geocoding only changes when we've actually moved. Skip the
-            // Nominatim request (and its fair-use rate limit) when we're within
-            // ~1 km of the coords we last resolved a name for. Otherwise this
-            // fires on every menu open and every timer tick.
-            if (this._locName && this._geoLat != null &&
-                Math.abs(this._lat - this._geoLat) < 0.01 &&
-                Math.abs(this._lon - this._geoLon) < 0.01)
-                return;
-            this._locName = await reverseGeocode(this._lat, this._lon);
-            this._geoLat  = this._lat;
-            this._geoLon  = this._lon;
+            // Reverse-geocode asynchronously — don't block the panel on Nominatim.
+            reverseGeocode(this._lat, this._lon).then(name => {
+                if (!this._destroyed) {
+                    this._locName = name;
+                    this._geoLat = this._lat;
+                    this._geoLon = this._lon;
+                    this._panel?.setLocation(this._locName);
+                }
+            }).catch(() => {
+                if (!this._destroyed) {
+                    this._locName = `${this._lat.toFixed(4)}, ${this._lon.toFixed(4)}`;
+                    this._geoLat = this._lat;
+                    this._geoLon = this._lon;
+                    this._panel?.setLocation(this._locName);
+                }
+            });
             return;
         }
 
-        // GeoClue unavailable — fall back to the last known coords from settings.
-        const lat = this._settings.get_double('location-latitude');
-        const lon = this._settings.get_double('location-longitude');
-        if (lat !== 0 || lon !== 0) {
-            this._lat     = lat;
-            this._lon     = lon;
-            this._locName = this._settings.get_string('location-name') || 'Last known location';
-            return;
-        }
+        // GeoClue unavailable — no fallback coords available either.
         throw new Error('Location unavailable. Set manually in Preferences.');
+    }
+
+    // ── Background GeoClue + reverse geocode refresh ─────────────────────
+    // Fire-and-forget: updates _lat/_lon/_locName when GeoClue resolves.
+    // Throttled so we don't hammer GeoClue or Nominatim on every timer tick.
+    // Cache invalidation and re-fetch are handled by _fetch() itself, which
+    // detects changed coords via _cachedLat/_cachedLon.
+    async _refreshLocationFromGeoClue() {
+        if (this._geocluePending) return;
+        if (Date.now() - this._geoclueLastTry < this._geoclueRetryMs) return;
+
+        this._geocluePending = true;
+        this._geoclueLastTry = Date.now();
+
+        try {
+            if (!this._geoclue) {
+                this._geoclue = await new Promise(resolve => {
+                    let settled = false;
+                    const timeoutId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 3, () => {
+                        if (!settled) {
+                            settled = true;
+                            logError('[WeatherPrime] GeoClue init timed out');
+                            resolve(null);
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    });
+                    Geoclue.Simple.new('weather-prime', Geoclue.AccuracyLevel.CITY, null,
+                        (_obj, result) => {
+                            if (settled) return;
+                            settled = true;
+                            GLib.source_remove(timeoutId);
+                            try { resolve(Geoclue.Simple.new_finish(result)); }
+                            catch (e) { logError('[WeatherPrime] GeoClue init failed:', e.message); resolve(null); }
+                        });
+                });
+
+                if (this._destroyed) {
+                    try { this._geoclue?.get_client()?.stop(); } catch { /* no client under portal */ }
+                    this._geoclue = null;
+                    return;
+                }
+            }
+
+            const loc = this._geoclue?.get_location() ?? null;
+            if (!loc) return;
+
+            this._lat = loc.latitude;
+            this._lon = loc.longitude;
+
+            // Reverse-geocode asynchronously
+            reverseGeocode(this._lat, this._lon).then(name => {
+                if (!this._destroyed) {
+                    this._locName = name;
+                    this._geoLat = this._lat;
+                    this._geoLon = this._lon;
+                    this._panel?.setLocation(this._locName);
+                }
+            }).catch(() => {
+                if (!this._destroyed) {
+                    this._locName = `${this._lat.toFixed(4)}, ${this._lon.toFixed(4)}`;
+                    this._geoLat = this._lat;
+                    this._geoLon = this._lon;
+                    this._panel?.setLocation(this._locName);
+                }
+            });
+        } finally {
+            this._geocluePending = false;
+        }
     }
 
     async _fetch(force = false) {
@@ -2555,7 +2714,23 @@ class WeatherIndicator extends PanelMenu.Button {
                 return;
             }
 
-            if (!weatherFresh) this._panel.setLoading();
+            if (!weatherFresh) {
+                // Show stale cached data immediately so the panel isn't blank
+                // while fresh data fetches in the background. Only show
+                // "Loading..." on first run when there's no cache at all.
+                if (this._cachedParsed) {
+                    this._panel.setData(this._cachedParsed, this.menu.isOpen);
+                    // Update the pill too so the top bar isn't stuck on "--"
+                    this._pillIcon.set_gicon(iconGicon(this._cachedParsed.current.icon));
+                    this._pillTemp.set_text(this._cachedParsed.current.temp);
+                    if (this._cachedParsed.alerts?.length > 0)
+                        this._pillAlert.show();
+                    else
+                        this._pillAlert.hide();
+                } else {
+                    this._panel.setLoading();
+                }
+            }
 
             // Kicked off here so it runs in parallel with the weather/AQ work
             // below; awaited just before the astronomy merge.
@@ -2575,32 +2750,63 @@ class WeatherIndicator extends PanelMenu.Button {
             const tryAirnow = (aqSource === 'auto' || aqSource === 'airnow') && airnowKey;
             const tryOwm    = (aqSource === 'auto' || aqSource === 'openweather') && owmKey;
 
-            let aqResult = aqFresh ? this._cachedAq : null;
-            if (!aqFresh) {
-                aqResult = { airnow: null, openweather: null };
-                if (tryAirnow) {
-                    aqResult.airnow = await fetchAirNow(this._lat, this._lon, airnowKey);
-                }
-                if (!aqResult.airnow && tryOwm) {
-                    aqResult.openweather = await fetchOpenWeatherAirPollution(this._lat, this._lon, owmKey);
-                }
-                this._cachedAq    = aqResult;
-                this._lastAqFetch = Date.now();
-            }
+            // Run provider AQ and PM2.5/PM10 independently of the weather
+            // request. AirNow can take the full 30s timeout, but it should never
+            // block startup of the main forecast or its parallel side requests.
+            let aqResult = aqFresh
+                ? this._cachedAq
+                : { airnow: null, openweather: null, pm25: null, pm10: null };
+            const aqPromise = aqFresh
+                ? Promise.resolve(this._cachedAq)
+                : (async () => {
+                    const fetchedAq = { airnow: null, openweather: null, pm25: null, pm10: null };
+                    const [omAqRaw, airnowResult] = await Promise.all([
+                        fetchJSON(buildAirQualityUrl(this._lat, this._lon)).catch(() => null),
+                        tryAirnow
+                            ? fetchAirNow(this._lat, this._lon, airnowKey)
+                            : Promise.resolve(null),
+                    ]);
+                    fetchedAq.airnow = airnowResult;
+                    if (!fetchedAq.airnow && tryOwm) {
+                        fetchedAq.openweather =
+                            await fetchOpenWeatherAirPollution(this._lat, this._lon, owmKey);
+                    }
+                    const omAq = parseOpenMeteoAq(omAqRaw);
+                    fetchedAq.pm25 = omAq.pm25;
+                    fetchedAq.pm10 = omAq.pm10;
+                    this._cachedAq    = fetchedAq;
+                    this._lastAqFetch = Date.now();
+                    return fetchedAq;
+                })();
+
+            // AQ is independent of the weather path. If it resolves after the
+            // weather payload renders, merge it into the cache and re-render
+            // rather than making the complete forecast wait for AQ.
+            aqPromise.then(result => {
+                aqResult = result;
+                if (this._destroyed || !this._cachedParsed) return;
+                this._cachedParsed.airquality ??= {};
+                this._cachedParsed.airquality.airnow      = result.airnow;
+                this._cachedParsed.airquality.openweather = result.openweather;
+                this._cachedParsed.airquality.pm25        = result.pm25 ?? null;
+                this._cachedParsed.airquality.pm10        = result.pm10 ?? null;
+                this._panel.setData(this._cachedParsed, this.menu.isOpen);
+            }).catch(e => logError('[WeatherPrime] AQ refresh failed:', e.message));
 
             let parsed;
             if (weatherFresh) {
                 parsed = this._cachedParsed;
                 parsed.airquality.airnow      = aqResult.airnow;
                 parsed.airquality.openweather = aqResult.openweather;
+                parsed.airquality.pm25        = aqResult.pm25 ?? null;
+                parsed.airquality.pm10        = aqResult.pm10 ?? null;
             } else {
                 const waiKey = this._settings.get_string('weatherai-key').trim();
                 // Tides are opt-in via NOAA (US only, keyless). fetchTides
                 // handles 'off' → null.
                 const tideSource = this._settings.get_string('tide-source');
 
-                const [aqData, alerts, waiAstroRaw, precipRaw, tides, nwsNarrative] = await Promise.all([
-                    fetchJSON(buildAirQualityUrl(this._lat, this._lon)).catch(() => null),
+                const [alerts, waiAstroRaw, precipRaw, tides, nwsNarrative] = await Promise.all([
                     fetchAlerts(this._lat, this._lon),
                     waiKey
                         ? fetchWeatherAiAstronomy(this._lat, this._lon, waiKey).catch(e => {
@@ -2627,11 +2833,11 @@ class WeatherIndicator extends PanelMenu.Button {
                         fetchWeatherAPI(this._lat, this._lon, key),
                         fetchJSON(buildOpenMeteoDailyWindUrl(this._lat, this._lon)).catch(() => null),
                     ]);
-                    parsed = parseWeatherAPI(raw, aqData, windUnit, pressureUnit, unit,
+                    parsed = parseWeatherAPI(raw, null, windUnit, pressureUnit, unit,
                                              dailyWindDirMap(omWindRaw));
                 } else {
                     const raw = await fetchJSON(buildOpenMeteoUrl(this._lat, this._lon, unit));
-                    parsed = parseOpenMeteo(raw, aqData, windUnit, pressureUnit, unit);
+                    parsed = parseOpenMeteo(raw, null, windUnit, pressureUnit, unit);
                 }
 
                 // Last-24h precip: a single keyless Open-Meteo source for both
@@ -2689,6 +2895,8 @@ class WeatherIndicator extends PanelMenu.Button {
                 parsed.alerts = alerts;
                 parsed.airquality.airnow      = aqResult.airnow;
                 parsed.airquality.openweather = aqResult.openweather;
+                parsed.airquality.pm25        = aqResult.pm25 ?? null;
+                parsed.airquality.pm10        = aqResult.pm10 ?? null;
                 parsed.lat = this._lat;
                 parsed.lon = this._lon;
                 // Preserve any radar already fetched for this location so the
