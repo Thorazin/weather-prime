@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Keep the weather panel lazy through background location, loading, and data updates
+- Refresh Open-Meteo PM2.5/PM10 data on the independent air-quality interval
+- Fetch air quality independently from weather so slow AQ providers do not delay the forecast
+
 ## v1.5.1 — 2026-06-20 (EGO v8)
 
 - Add a homepage URL to metadata so extensions.gnome.org links back to the GitHub repo
